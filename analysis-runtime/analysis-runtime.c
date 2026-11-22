@@ -15,6 +15,7 @@ AllocationGeneration alloc_gens[100];
 void record_malloc(void *ptr, size_t size, void *ptr_location){
     //Check for failed malloc, and if so, log it and return
     if(ptr == NULL){
+        ptr_invalidate(ptr_location);
         write_event_log(MALLOC_FAILED, NULL, NULL);
         return;
     }

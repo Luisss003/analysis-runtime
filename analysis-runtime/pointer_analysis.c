@@ -3,121 +3,82 @@
 #include "event_log.h"
 #include <stdlib.h>
 #include <stdio.h>
-#include <string.h>
 #include <stdint.h>
 
 PointerMetadata ptr_metadata[100];
 int id = 0;
 
-/**
- * Upon a call to maloc(), we take the generation, and associate a "PointerMetadata" with it. 
- * This metadata will be used to track the provenance of pointers that point to this generation.
- */
+// A storage location has one current association. NULL locations represent
+// malloc results whose eventual destination is not yet observable; key those
+// temporary associations by value instead of treating them as one location.
+static PointerMetadata *assign_metadata(int generation, void *value, void *location) {
+    PointerMetadata *metadata = NULL;
+    for(int i = 0; i < id; i++) {
+        if(ptr_metadata[i].location == location &&
+            (location != NULL || ptr_metadata[i].points_to == value)) {
+            metadata = &ptr_metadata[i];
+            break;
+        }
+    }
 
-//Return struct itself to avoid use after scope
-PointerMetadata preprocess(AllocationGeneration *gen, void *points_to, void *location){
-    PointerMetadata ptr;
-    ptr.id = id;
-    ptr.generation = gen->generation;
-    ptr.points_to = points_to;
-    ptr.location = location;
-                   
-    ptr_metadata[id] = ptr;
-    id++;
-    return ptr;
-}   
+    if(metadata == NULL) {
+        if((size_t)id >= sizeof ptr_metadata / sizeof ptr_metadata[0]) {
+            fprintf(stderr, "Pointer metadata capacity exceeded\n");
+            exit(EXIT_FAILURE);
+        }
+        metadata = &ptr_metadata[id];
+        metadata->id = id++;
+        metadata->reassign_flag = 0;
+    }
+    else {
+        metadata->reassign_flag = 1;
+    }
+    metadata->generation = generation;
+    metadata->points_to = value;
+    metadata->location = location;
+    return metadata;
+}
 
-/**
- * Creating a copy of a ptr means the copy recieves the provenance of the original pointer.
- * 
- * We need to consider every variant of a pointer copy, including:
- * 1. Decleration assignment: int *a = b;
- * 2. Ressignment: a = b;
- * 3. Pointer Cast: int *a = (int *)b;
- * 4. Void Conversion: void *a = (void *)b;
- * 5. Pointer Array: int *a[10]; a[0] = b;
- * 6. Struct Field Assignment: struct A { int *a; }; struct A s; s.a = b;
- * 7. Function Argument: void foo(int *a); foo(b);
- * 8. Function Return: int *foo(); int *a = foo();
- * 9. Conditional Assignment: int *a = (cond) ? b : c;
- */
-void ptr_shallow_copy(void *orig_location, void *copy_value, void *copy_location){
-    //1. Find original pointer metadata
+void ptr_invalidate(void *location) {
+    if(location == NULL) {
+        return;
+    }
+    for(int i = 0; i < id; i++) {
+        if(ptr_metadata[i].location == location) {
+            ptr_metadata[i].generation = -1;
+            ptr_metadata[i].points_to = NULL;
+        }
+    }
+}
+
+PointerMetadata preprocess(AllocationGeneration *gen, void *points_to, void *location) {
+    return *assign_metadata(gen->generation, points_to, location);
+}
+
+void ptr_shallow_copy(void *orig_location, void *copy_value, void *copy_location) {
     PointerMetadata *orig_ptr = resolve_metadata(orig_location, copy_value);
-
-    //If the original ptr MD isn't found, its likely not associated with the heap, so ignore.
-    //TODO: Add mmap + munmap support since those are other ways of heap allocations.
-    if(orig_ptr == NULL){
-        printf("Error: original pointer metadata not found\n");
+    if(orig_ptr == NULL) {
+        ptr_invalidate(copy_location);
         return;
     }
 
-    //2. Check if we are creating a new pointer, or reassigning an existing pointer
-    for(int i = 0; i < id; i++){
-        if (ptr_metadata[i].location == copy_location){
-            fprintf(stderr, "Reassigned\n");
-            //Pointer reassigned, so update stored metadata with provenance of original/src pointer
-            ptr_metadata[i].generation = orig_ptr->generation;
-            ptr_metadata[i].points_to = orig_ptr->points_to;
-            ptr_metadata[i].reassign_flag = 1;
-            write_event_log(POINTER_PROVENANCE_PROPOGATION, orig_ptr, &ptr_metadata[i]);
-            return;
-        }
-    }
-    fprintf(stderr, "No reassign\n");
-    PointerMetadata copy_ptr;
-    copy_ptr.id = id;
-    copy_ptr.generation = orig_ptr->generation;
-    copy_ptr.points_to = orig_ptr->points_to;
-    copy_ptr.location = copy_location;
-    copy_ptr.reassign_flag = 0;
-
-    //3. Store the new pointer metadata in the global array
-    if(memcpy(&ptr_metadata[id], &copy_ptr, sizeof(copy_ptr)) == NULL) {
-        exit(0);
-    }
-    write_event_log(POINTER_PROVENANCE_PROPOGATION, orig_ptr, &ptr_metadata[id]);
-    
-    id++;
+    // Preserve the source for logging even for self-assignment.
+    PointerMetadata original = *orig_ptr;
+    PointerMetadata *copy = assign_metadata(original.generation, copy_value, copy_location);
+    write_event_log(POINTER_PROVENANCE_PROPOGATION, &original, copy);
 }
 
-void ptr_arithmetic( void *src_location, void *src_value, void *derived_value, 
+void ptr_arithmetic(void *src_location, void *src_value, void *derived_value,
     void *dst_location) {
-        //1. Find the original pointer metadata
-        PointerMetadata *src_metadata = resolve_metadata(src_location, src_value);
-        if(src_metadata == NULL) {
-            fprintf(stderr, "ptr_arithmetic fail\n");
-            exit(0);
-        }
+    PointerMetadata *src_metadata = resolve_metadata(src_location, src_value);
+    if(src_metadata == NULL) {
+        ptr_invalidate(dst_location);
+        return;
+    }
 
-        /**
-         * 2. Handle inc/dec OR self reassignment (i.e a = a + 4)
-         * Simply update metadata
-         */
-        if(src_location == dst_location) {
-            //Create of old metadata for event logging
-            PointerMetadata old_metadata = *src_metadata;
-            src_metadata->points_to = derived_value;
-            src_metadata->reassign_flag = 1;
-            write_event_log(POINTER_ARITHMETIC, &old_metadata, src_metadata);
-            return;
-        }
-
-        //3. Create new metadata for derived pointer
-        PointerMetadata derived_metadata;
-        derived_metadata.id = id;
-        derived_metadata.generation = src_metadata->generation;
-        derived_metadata.points_to = derived_value;
-        derived_metadata.location = dst_location;
-        derived_metadata.reassign_flag = 0;
-
-        //4. Store the new pointer metadata in the global array
-        if(memcpy(&ptr_metadata[id], &derived_metadata, sizeof(derived_metadata)) == NULL) {
-            exit(0);
-        }
-        write_event_log(POINTER_ARITHMETIC, src_metadata, &ptr_metadata[id]);
-        
-        id++;
+    PointerMetadata original = *src_metadata;
+    PointerMetadata *derived = assign_metadata(original.generation, derived_value, dst_location);
+    write_event_log(POINTER_ARITHMETIC, &original, derived);
 }
 
 static void log_stale_access(EventType event_type, PointerMetadata *metadata,
@@ -140,41 +101,9 @@ static void log_stale_access(EventType event_type, PointerMetadata *metadata,
     write_event_log(event_type, metadata, &stale_access);
 }
 
-/**
- * We can define a memory read as using a pointer to retrieve a value from
- * memory. The destination is irrelevant in this case. This means we only
- * call this function on load instructions.
- */
-void mem_read(void *src_location, void *src_value, void *dst_location, void *dst_value, size_t read_size){
-    //1. Find the original pointer metadata
-    PointerMetadata *src_metadata =
-        resolve_metadata(src_location, src_value);
-
-    if (src_metadata == NULL) {
-        fprintf(stderr,
-            "mem_read fail: src_location=%p, src_value=%p, size=%zu\n",
-            src_location,
-            src_value,
-            read_size
-        );
-        return;
-    }
-
-
-    //2. Determine if pointer is referring to a stale AG
-    //A valid memory access
-    ALLOC_STATE state = resolve_state(src_metadata->generation);
-    if(state == LIVE) {
-        write_event_log(MEM_READ, src_metadata, NULL);
-    }
-    else if(state == FREED) {
-        log_stale_access(MEM_READ_STALE, src_metadata, read_size);
-    }
-}
-
-// Resolve provenance using the base pointer, but log the actual store address.
-void mem_write(void *pointer_location, void *pointer_value, void *access_address,
-    size_t write_size) {
+// Resolve provenance using the base pointer, but log the actual accessed address.
+static void mem_access(EventType live_event, EventType stale_event,
+    void *pointer_location, void *pointer_value, void *access_address, size_t access_size) {
     PointerMetadata *metadata = resolve_metadata(pointer_location, pointer_value);
     if(metadata == NULL) {
         return;
@@ -184,16 +113,28 @@ void mem_write(void *pointer_location, void *pointer_value, void *access_address
     access_metadata.points_to = access_address;
     ALLOC_STATE state = resolve_state(metadata->generation);
     if(state == LIVE) {
-        write_event_log(MEM_WRITE, &access_metadata, NULL);
+        write_event_log(live_event, &access_metadata, NULL);
     }
     else if(state == FREED) {
-        log_stale_access(MEM_WRITE_STALE, &access_metadata, write_size);
+        log_stale_access(stale_event, &access_metadata, access_size);
     }
+}
+
+void mem_read(void *pointer_location, void *pointer_value, void *access_address,
+    size_t read_size) {
+    mem_access(MEM_READ, MEM_READ_STALE, pointer_location, pointer_value,
+        access_address, read_size);
+}
+
+void mem_write(void *pointer_location, void *pointer_value, void *access_address,
+    size_t write_size) {
+    mem_access(MEM_WRITE, MEM_WRITE_STALE, pointer_location, pointer_value,
+        access_address, write_size);
 }
 
 PointerMetadata *resolve_metadata(void *location, void *value) {
     for(int i = 0; i < id; i++){
-        if(ptr_metadata[i].location == location &&
+        if(ptr_metadata[i].generation >= 0 && ptr_metadata[i].location == location &&
             ptr_metadata[i].points_to == value){
             return &ptr_metadata[i];
         }
@@ -202,12 +143,10 @@ PointerMetadata *resolve_metadata(void *location, void *value) {
 }
 
 ALLOC_STATE resolve_state(size_t generation){
-    int i = 0;
-    while(alloc_gens[i].usable_base != NULL) {
+    for(int i = 0; i < current_generation; i++) {
         if(alloc_gens[i].generation == generation){
             return alloc_gens[i].state;
         }
-        i++;
     }
     return UNKNOWN;
 }

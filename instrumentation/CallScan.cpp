@@ -146,16 +146,21 @@ struct CallScan : PassInfoMixin<CallScan> {
             )
         );
 
+        FunctionCallee ptr_invalidate =
+        M.getOrInsertFunction(
+            "ptr_invalidate",
+            FunctionType::get(VoidTy, {PtrTy}, false)
+        );
+
         FunctionCallee mem_read =
         M.getOrInsertFunction(
             "mem_read",
             FunctionType::get(
                 VoidTy,
                 {
-                    PtrTy, // src_location
-                    PtrTy, // src_value
-                    PtrTy, // dst_location
-                    PtrTy, // dst_value
+                    PtrTy, // pointer_location
+                    PtrTy, // pointer_value
+                    PtrTy, // access_address
                     I64Ty  // read_size
                 },
                 false
@@ -242,57 +247,6 @@ struct CallScan : PassInfoMixin<CallScan> {
                     }
 
                     // -----------------------------------
-                    // Destination location
-                    // -----------------------------------
-
-                    Value *DestinationLocation =
-                        ConstantPointerNull::get(PtrTy);
-
-                    // Handle the straightforward pattern:
-                    //
-                    // %x = load i8, ptr %src
-                    // store i8 %x, ptr %dst
-                    //
-                    // More complex uses of the loaded SSA value
-                    // do not necessarily have one destination.
-                    if (auto *Store = dyn_cast<StoreInst>(Next)) {
-
-                        if (Store->getValueOperand() == Load &&
-                            Store->getPointerOperand()
-                                ->getType()
-                                ->getPointerAddressSpace() == 0) {
-
-                            DestinationLocation =
-                                Store->getPointerOperand();
-                        }
-                    }
-
-                    // -----------------------------------
-                    // Capture loaded value
-                    // -----------------------------------
-
-                    // A load can return an integer, floating-point
-                    // value, pointer, vector, etc.
-                    //
-                    // Allocate temporary storage so dst_value
-                    // always points to the loaded bytes.
-                    IRBuilder<> EntryBuilder(
-                        &*Load->getFunction()
-                            ->getEntryBlock()
-                            .getFirstInsertionPt()
-                    );
-
-                    AllocaInst *ValueSnapshot =
-                        EntryBuilder.CreateAlloca(
-                            LoadedType,
-                            nullptr,
-                            "mem_read.snapshot"
-                        );
-
-                    // Copy the SSA result into the snapshot.
-                    Builder.CreateStore(Load, ValueSnapshot);
-
-                    // -----------------------------------
                     // Runtime hook
                     // -----------------------------------
 
@@ -300,9 +254,8 @@ struct CallScan : PassInfoMixin<CallScan> {
                         mem_read,
                         {
                             SourceLocation,
+                            BasePointer,
                             SourceValue,
-                            DestinationLocation,
-                            ValueSnapshot,
                             ConstantInt::get(I64Ty, ReadSize)
                         }
                     );
@@ -393,17 +346,7 @@ struct CallScan : PassInfoMixin<CallScan> {
 
                     } else {
 
-                        // No known source storage location.
-                        // Invalidate any prior destination
-                        // association using existing behavior.
-                        Builder.CreateCall(
-                            ptr_shallow_copy,
-                            {
-                                ConstantPointerNull::get(PtrTy),
-                                Stored,
-                                Destination
-                            }
-                        );
+                        Builder.CreateCall(ptr_invalidate, {Destination});
                     }
 
                     // Do not also record a shallow copy.
@@ -417,17 +360,20 @@ struct CallScan : PassInfoMixin<CallScan> {
                     Stored, Builder
                 );
 
-                if (!Source)
-                    Source = ConstantPointerNull::get(PtrTy);
-
-                Builder.CreateCall(
-                    ptr_shallow_copy,
-                    {
-                        Source,
-                        Stored,
-                        Destination
-                    }
-                );
+                if (Source || isMallocResult(Stored)) {
+                    // Unassociated malloc results have temporary metadata at
+                    // NULL. Other values without a source must stay unknown.
+                    Builder.CreateCall(
+                        ptr_shallow_copy,
+                        {
+                            Source ? Source : ConstantPointerNull::get(PtrTy),
+                            Stored,
+                            Destination
+                        }
+                    );
+                } else {
+                    Builder.CreateCall(ptr_invalidate, {Destination});
+                }
 
                 continue;
             }
