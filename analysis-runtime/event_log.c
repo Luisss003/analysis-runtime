@@ -190,9 +190,10 @@ int write_event_log(EventType event_type, void *ptr, void *ptr2){
             exit(0);
         }
     }
-    else if(event_type == MEM_READ) {
+    else if(event_type == MEM_READ || event_type == MEM_WRITE) {
         PointerMetadata *src = (PointerMetadata *)ptr;
-        int written = snprintf(final_log, 255 ,"[EventType=mr,EventID=%d,Pointer=%p]\n", 
+        int written = snprintf(final_log, 255 ,"[EventType=%s,EventID=%d,Pointer=%p]\n",
+            event_type == MEM_READ ? "mr" : "mw",
             event_id, 
             src->points_to);
         if(write(event_log_fd, final_log, written) == -1){
@@ -200,11 +201,22 @@ int write_event_log(EventType event_type, void *ptr, void *ptr2){
             exit(0);
         }
     }
-    else if(event_type == MEM_READ_STALE) {
+    else if(event_type == MEM_READ_STALE || event_type == MEM_WRITE_STALE) {
         PointerMetadata *src = (PointerMetadata *)ptr;
-        int written = snprintf(final_log, 255 ,"[EventType=msr,EventID=%d,Pointer=%p]\n", 
+        StaleAccessEvent *stale_access = (StaleAccessEvent *)ptr2;
+        AllocationGeneration *intended_generation = stale_access->intended_generation;
+        char intended_generation_str[32] = "UNKNOWN";
+        if(intended_generation != NULL) {
+            snprintf(intended_generation_str, sizeof(intended_generation_str), "%zu",
+                intended_generation->generation);
+        }
+        int written = snprintf(final_log, 255 ,"[EventType=%s,EventID=%d,Stale_Pointer=%p,Attempted_Generation=%zu,Intended_Generation=%s,Access_Size=%zu]\n",
+            event_type == MEM_READ_STALE ? "msr" : "msw",
             event_id, 
-            src->points_to);
+            src->points_to,
+            (size_t)src->generation,
+            intended_generation_str,
+            stale_access->access_size);
         if(write(event_log_fd, final_log, written) == -1){
             perror("Failed to write to event log file");
             exit(0);

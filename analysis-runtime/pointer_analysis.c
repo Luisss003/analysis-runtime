@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 
 PointerMetadata ptr_metadata[100];
 int id = 0;
@@ -42,13 +43,7 @@ PointerMetadata preprocess(AllocationGeneration *gen, void *points_to, void *loc
  */
 void ptr_shallow_copy(void *orig_location, void *copy_value, void *copy_location){
     //1. Find original pointer metadata
-    PointerMetadata *orig_ptr = NULL;
-    for(int i = 0; i < id; i++){
-        if(ptr_metadata[i].location == orig_location){
-            orig_ptr = &ptr_metadata[i];
-            break;
-        }
-    }
+    PointerMetadata *orig_ptr = resolve_metadata(orig_location, copy_value);
 
     //If the original ptr MD isn't found, its likely not associated with the heap, so ignore.
     //TODO: Add mmap + munmap support since those are other ways of heap allocations.
@@ -125,6 +120,26 @@ void ptr_arithmetic( void *src_location, void *src_value, void *derived_value,
         id++;
 }
 
+static void log_stale_access(EventType event_type, PointerMetadata *metadata,
+    size_t access_size) {
+    AllocationGeneration *intended_generation = NULL;
+    uintptr_t address = (uintptr_t)metadata->points_to;
+    for(int i = current_generation - 1; i >= 0; i--) {
+        AllocationGeneration *generation = &alloc_gens[i];
+        uintptr_t base = (uintptr_t)generation->usable_base;
+        if(generation->state == LIVE && address >= base &&
+            address - base < generation->requested_size) {
+            intended_generation = generation;
+            break;
+        }
+    }
+    StaleAccessEvent stale_access = {
+        .intended_generation = intended_generation,
+        .access_size = access_size
+    };
+    write_event_log(event_type, metadata, &stale_access);
+}
+
 /**
  * We can define a memory read as using a pointer to retrieve a value from
  * memory. The destination is irrelevant in this case. This means we only
@@ -153,7 +168,26 @@ void mem_read(void *src_location, void *src_value, void *dst_location, void *dst
         write_event_log(MEM_READ, src_metadata, NULL);
     }
     else if(state == FREED) {
-        write_event_log(MEM_READ_STALE, src_metadata, NULL);
+        log_stale_access(MEM_READ_STALE, src_metadata, read_size);
+    }
+}
+
+// Resolve provenance using the base pointer, but log the actual store address.
+void mem_write(void *pointer_location, void *pointer_value, void *access_address,
+    size_t write_size) {
+    PointerMetadata *metadata = resolve_metadata(pointer_location, pointer_value);
+    if(metadata == NULL) {
+        return;
+    }
+
+    PointerMetadata access_metadata = *metadata;
+    access_metadata.points_to = access_address;
+    ALLOC_STATE state = resolve_state(metadata->generation);
+    if(state == LIVE) {
+        write_event_log(MEM_WRITE, &access_metadata, NULL);
+    }
+    else if(state == FREED) {
+        log_stale_access(MEM_WRITE_STALE, &access_metadata, write_size);
     }
 }
 

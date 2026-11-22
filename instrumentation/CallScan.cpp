@@ -1,5 +1,6 @@
 
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Constants.h"
@@ -161,7 +162,18 @@ struct CallScan : PassInfoMixin<CallScan> {
             )
         );
 
+        FunctionCallee mem_write =
+        M.getOrInsertFunction(
+            "mem_write",
+            FunctionType::get(
+                VoidTy,
+                {PtrTy, PtrTy, PtrTy, I64Ty},
+                false
+            )
+        );
+
         SmallVector<Instruction *, 128> WorkList;
+        SmallPtrSet<StoreInst *, 16> MallocAssociatedStores;
 
         // Store all instructs in module for processing.
         for (Function &F : M) {
@@ -300,6 +312,35 @@ struct CallScan : PassInfoMixin<CallScan> {
             if (auto *Store = dyn_cast<StoreInst>(I)) {
 
                 Value *Stored = Store->getValueOperand();
+                Value *Destination = Store->getPointerOperand();
+
+                if (Store->getPointerAddressSpace() != 0)
+                    continue;
+
+                // Observe the destination before the store can overwrite
+                // either memory or pointer metadata. Pointer propagation
+                // below still runs after pointer-valued stores.
+                TypeSize Size =
+                    M.getDataLayout().getTypeStoreSize(Stored->getType());
+                if (!Size.isScalable() && Size.getFixedValue() != 0) {
+                    IRBuilder<> AccessBuilder(Store);
+                    Value *BasePointer = getGEPBase(Destination);
+                    Value *PointerLocation =
+                        getSourceLocation(BasePointer, AccessBuilder);
+
+                    if (PointerLocation &&
+                        PointerLocation->getType()->getPointerAddressSpace() == 0) {
+                        AccessBuilder.CreateCall(
+                            mem_write,
+                            {
+                                PointerLocation,
+                                BasePointer,
+                                Destination,
+                                ConstantInt::get(I64Ty, Size.getFixedValue())
+                            }
+                        );
+                    }
+                }
 
                 if (!Stored->getType()->isPointerTy())
                     continue;
@@ -308,16 +349,10 @@ struct CallScan : PassInfoMixin<CallScan> {
                         ->getPointerAddressSpace() != 0)
                     continue;
 
-                Value *Destination =
-                    Store->getPointerOperand();
-
-                if (Destination->getType()
-                        ->getPointerAddressSpace() != 0)
-                    continue;
-
-                // malloc's initial storage association
-                // is handled by record_malloc.
-                if (isMallocResult(Stored))
+                // Only skip copies whose destination was already associated
+                // by record_malloc. A store through a loaded heap pointer can
+                // occur later and still needs provenance propagation.
+                if (isMallocResult(Stored) && MallocAssociatedStores.contains(Store))
                     continue;
 
                 Instruction *Next = Store->getNextNode();
@@ -436,6 +471,7 @@ struct CallScan : PassInfoMixin<CallScan> {
 
                         PtrLocation =
                             Store->getPointerOperand();
+                        MallocAssociatedStores.insert(Store);
 
                         // Record after the initial store.
                         InsertBefore = Store->getNextNode();

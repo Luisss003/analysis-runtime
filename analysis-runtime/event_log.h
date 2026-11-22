@@ -19,9 +19,17 @@ typedef enum  {
     POINTER_ALLOCATION,
     POINTER_ARITHMETIC,
     MEM_READ_STALE,
-    MEM_READ
+    MEM_READ,
+    MEM_WRITE_STALE,
+    MEM_WRITE
     
 } EventType;
+
+// Stale reads and writes pass this context as write_event_log's ptr2 argument.
+typedef struct {
+    struct AllocationGeneration *intended_generation;
+    size_t access_size; // Bytes accessed by the attempted read or write.
+} StaleAccessEvent;
 
 int write_event_log(EventType event_type, void *ptr, void *ptr2);
 void read_event_log();
