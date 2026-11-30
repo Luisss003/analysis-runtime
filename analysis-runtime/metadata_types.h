@@ -2,6 +2,7 @@
 #define METADATA_TYPES_H
 
 #include <stddef.h>
+#include "alloc_metadata.h"
 
 typedef struct  {
     int id;
@@ -11,11 +12,15 @@ typedef struct  {
     int reassign_flag; //Determine if a pointer was reassigned to a new value in its lifetime
 } PointerMetadata;
 
-//Allocation Metadata
+/**
+ * Chunk metadata for glibc model
+ */
+//Chunk Metadata
 typedef enum ALLOC_STATE {
     UNKNOWN,
     LIVE,
     FREED,
 } ALLOC_STATE;
+
 
 #endif

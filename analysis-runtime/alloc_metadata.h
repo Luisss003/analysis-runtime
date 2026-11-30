@@ -17,44 +17,6 @@ typedef struct AllocationGeneration {
     PointerMetadata pointers[10];
 } AllocationGeneration;
 
-///////////////////////////////////////////////////////////////////
-//Chunk Metadata
-enum CHUNK_ORIGIN {
-    MALLOC,
-    CALLOC,
-    REALLOC,
-    MMAP,
-    UNKNOWN_ORIGIN,
-};
-
-enum CHUNK_STATE {
-    CHUNK_LIVE,
-    CHUNK_TCACHE,
-    CHUNK_FASTBIN,
-    CHUNK_UNSORTED_BIN,
-    CHUNK_SMALLBIN,
-    CHUNK_LARGEBIN,
-    CHUNK_TOP,
-};
-
-enum CHUNK_END {
-    CONSOLIDATED,
-    SPLIT,
-    TOP,
-    UNMMAP,
-};
-
-typedef struct {
-    enum CHUNK_STATE state;
-    void *base;
-    size_t size; //range = [base, base + size)
-    enum CHUNK_ORIGIN origin;
-    enum CHUNK_STATE chunk_state;
-    size_t id;
-    enum CHUNK_END end;
-    struct AllocationGeneration *alloc_gen; //Associated allocation generation
-} ChunkMetadata ;
-
 extern int current_generation;
 extern AllocationGeneration alloc_gens[100];
 
