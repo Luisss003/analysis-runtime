@@ -10,6 +10,7 @@ typedef struct AllocationGeneration {
     size_t generation;
     void *usable_base;
     size_t requested_size;
+    size_t chunk_size; // Zero when the physical glibc size class is unknown.
     int creation_event_id; //The event ID that created this generation
     int free_event_id; //The event ID that freed this generation 
     ALLOC_STATE state;
