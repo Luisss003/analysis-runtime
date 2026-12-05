@@ -1,46 +1,56 @@
-#include <time.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/stat.h>
-#include <malloc.h>
-#include <string.h>
 
 #include "event_log.h"
-#include "alloc_metadata.h"
+#include "allocator_log.h"
 
 int event_log_fd = -1;
 int event_id = 0;
 
-int open_event_log(){
-    event_log_fd = open("event_log.bin", O_RDWR | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
-    if(event_log_fd == -1){
+int open_event_log(void) {
+    if (event_log_fd != -1)
+        return event_log_fd;
+    event_log_fd = open(EVENT_LOG_PATH, O_RDWR | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
+    if (event_log_fd == -1) {
         perror("Failed to open event log file");
-        exit(0);
+        exit(EXIT_FAILURE);
     }
+    open_allocator_log();
     return event_log_fd;
+}
+
+void close_event_log(void) {
+    if (event_log_fd != -1) {
+        close(event_log_fd);
+        event_log_fd = -1;
+    }
+    close_allocator_log();
+    event_id = 0;
 }
 
 int write_event_log(EventType event_type, void *ptr, void *ptr2){
     if(event_log_fd == -1){
         open_event_log();
     }
-    char final_log[256];
+    char final_log[1024];
+    int written;
     char ptr_str[256] = {0};
 
-    if (event_type == GENERATION_CREATION) {
-        AllocationGeneration *alloc_gen = (AllocationGeneration *)ptr;
-
+    if (event_type == GENERATION_CREATION || event_type == GENERATION_CREATION_REUSE) {
+        const AllocationGeneration *alloc_gen = ptr;
         size_t offset = 0;
         int first = 1;
 
-        int written = snprintf(ptr_str, sizeof(ptr_str), "Pointers=[");
-        if (written < 0 || (size_t)written >= sizeof(ptr_str))
+        int ptr_written = snprintf(ptr_str, sizeof(ptr_str), "Pointers=[");
+        if (ptr_written < 0 || (size_t)ptr_written >= sizeof(ptr_str))
             exit(0);
 
-        offset += (size_t)written;
+        offset += (size_t)ptr_written;
 
         for (int i = 0; i < 10; i++) {
             void *ptr_local = alloc_gen->pointers[i].location;
@@ -48,7 +58,7 @@ int write_event_log(EventType event_type, void *ptr, void *ptr2){
             if (ptr_local == NULL)
                 continue;
 
-            written = snprintf(
+            ptr_written = snprintf(
                 ptr_str + offset,
                 sizeof(ptr_str) - offset,
                 "%s%p",
@@ -56,150 +66,87 @@ int write_event_log(EventType event_type, void *ptr, void *ptr2){
                 ptr_local
             );
 
-            if (written < 0 ||
-                (size_t)written >= sizeof(ptr_str) - offset)
+            if (ptr_written < 0 ||
+                (size_t)ptr_written >= sizeof(ptr_str) - offset)
                 exit(0);
 
-            offset += (size_t)written;
+            offset += (size_t)ptr_written;
             first = 0;
         }
 
-        written = snprintf(
+        ptr_written = snprintf(
             ptr_str + offset,
             sizeof(ptr_str) - offset,
             "]"
         );
 
-        if (written < 0 ||
-            (size_t)written >= sizeof(ptr_str) - offset)
+        if (ptr_written < 0 ||
+            (size_t)ptr_written >= sizeof(ptr_str) - offset)
             exit(0);
 
-        int log_written = snprintf(
+        written = snprintf(
             final_log,
             sizeof(final_log),
-            "[EventType=c,EventID=%d,GenerationID=%zu,"
+            "[EventType=%s,EventID=%d,GenerationID=%zu,"
             "Base=%p,RequestedSize=%zu,%s]\n",
+            event_type == GENERATION_CREATION ? "c" : "r",
             event_id,
             alloc_gen->generation,
-            (void *)alloc_gen->usable_base,
+            alloc_gen->usable_base,
             alloc_gen->requested_size,
             ptr_str
         );
-
-        if (log_written < 0 || (size_t)log_written >= sizeof(final_log)) {
-            fprintf(stderr, "Event log formatting failed or was truncated\n");
-            return -1;
-        }
-
-        if (write(event_log_fd, final_log, (size_t)log_written) == -1) {
-            perror("Failed to write to event log file");
-            return -1;
-        }
-    }
-    else if(event_type == GENERATION_CREATION_REUSE){
-        AllocationGeneration *alloc_gen = (AllocationGeneration *)ptr;
-        int written = snprintf(final_log, 255 ,"[EventType=r,EventID=%d,GenerationID=%zu,Base=%p,RequestedSize=%zu]\n", 
-            event_id, 
-            alloc_gen->generation, 
-            alloc_gen->usable_base, 
-            alloc_gen->requested_size);
-   
-        if(write(event_log_fd, final_log, written) == -1){
-            perror("Failed to write to event log file");
-            exit(0);
-        }
-
     }
     else if(event_type == GENERATION_FREE){
-        AllocationGeneration *alloc_gen = (AllocationGeneration *)ptr;
-        int written = snprintf(final_log, 255 ,"[EventType=f,EventID=%d,GenerationID=%zu,Base=%p,RequestedSize=%zu]\n", 
-                    event_id, 
-                    alloc_gen->generation, 
-                    alloc_gen->usable_base, 
-                    alloc_gen->requested_size);
-   
-        if(write(event_log_fd, final_log, written) == -1){
-            perror("Failed to write to event log file");
-            exit(0);
-        } 
+        const AllocationGeneration *alloc_gen = ptr;
+        written = snprintf(final_log, sizeof final_log,
+            "[EventType=f,EventID=%d,GenerationID=%zu,Base=%p,RequestedSize=%zu]\n",
+            event_id, alloc_gen->generation, alloc_gen->usable_base, alloc_gen->requested_size);
     }
     else if(event_type == FREE_NULL){
-        int written = snprintf(final_log, 255, "[EventType=fn,EventID=%d]\n",
+        written = snprintf(final_log, sizeof final_log, "[EventType=fn,EventID=%d]\n",
                     event_id);
-        if(write(event_log_fd, final_log, written) == -1){
-            perror("Failed to write to event log file");
-            exit(0);
-        } 
     }
     else if(event_type == MALLOC_FAILED){
-        int written = snprintf(final_log, 255, "[EventType=mf,EventID=%d]\n",
+        written = snprintf(final_log, sizeof final_log, "[EventType=mf,EventID=%d]\n",
                     event_id);
-        if(write(event_log_fd, final_log, written) == -1){
-            perror("Failed to write to event log file");
-            exit(0);
-        } 
     }
     else if(event_type == FREE_INVALID){
-        int written = snprintf(final_log, 255, "[EventType=fi,EventID=%d]\n",
+        written = snprintf(final_log, sizeof final_log, "[EventType=fi,EventID=%d]\n",
                     event_id);
-        if(write(event_log_fd, final_log, written) == -1){
-            perror("Failed to write to event log file");
-            exit(0);
-        } 
     }
     else if(event_type == FREE_DOUBLE){
-        int written = snprintf(final_log, 255, "[EventType=fd,EventID=%d]\n",
+        written = snprintf(final_log, sizeof final_log, "[EventType=fd,EventID=%d]\n",
                     event_id);
-        if(write(event_log_fd, final_log, written) == -1){
-            perror("Failed to write to event log file");
-            exit(0);
-        } 
     }
     else if(event_type == MALLOC_OVERLAP){
-        int written = snprintf(final_log, 255, "[EventType=mo,EventID=%d]\n",
+        written = snprintf(final_log, sizeof final_log, "[EventType=mo,EventID=%d]\n",
                     event_id);
-        if(write(event_log_fd, final_log, written) == -1){
-            perror("Failed to write to event log file");
-            exit(0);
-        } 
     }
     else if(event_type == POINTER_PROVENANCE_PROPOGATION) {
         PointerMetadata *src = (PointerMetadata *)ptr;
-        PointerMetadata *dst = (PointerMetadata *)ptr2; 
-        
-        int written = snprintf(final_log, 255 ,"[EventType=pp,EventID=%d,OriginalPointer=%p,CopyPointer=%p]\n", 
-            event_id, 
+        PointerMetadata *dst = (PointerMetadata *)ptr2;
+
+        written = snprintf(final_log, sizeof final_log, "[EventType=pp,EventID=%d,OriginalPointer=%p,CopyPointer=%p]\n",
+            event_id,
             src->location,
             dst->location);
-        if(write(event_log_fd, final_log, written) == -1){
-            perror("Failed to write to event log file");
-            exit(0);
-        }
-        fprintf(stderr, "Pass?\n");
     }
     else if(event_type == POINTER_ARITHMETIC) {
         PointerMetadata *src = (PointerMetadata *)ptr;
-        PointerMetadata *dst = (PointerMetadata *)ptr2; 
-        
-        int written = snprintf(final_log, 255 ,"[EventType=pa,EventID=%d,OriginalPointer=%p,DerivedPointer=%p]\n", 
-            event_id, 
+        PointerMetadata *dst = (PointerMetadata *)ptr2;
+
+        written = snprintf(final_log, sizeof final_log, "[EventType=pa,EventID=%d,OriginalPointer=%p,DerivedPointer=%p]\n",
+            event_id,
             src->points_to,
             dst->points_to);
-        if(write(event_log_fd, final_log, written) == -1){
-            perror("Failed to write to event log file");
-            exit(0);
-        }
     }
     else if(event_type == MEM_READ || event_type == MEM_WRITE) {
         PointerMetadata *src = (PointerMetadata *)ptr;
-        int written = snprintf(final_log, 255 ,"[EventType=%s,EventID=%d,Pointer=%p]\n",
+        written = snprintf(final_log, sizeof final_log, "[EventType=%s,EventID=%d,Pointer=%p]\n",
             event_type == MEM_READ ? "mr" : "mw",
-            event_id, 
+            event_id,
             src->points_to);
-        if(write(event_log_fd, final_log, written) == -1){
-            perror("Failed to write to event log file");
-            exit(0);
-        }
     }
     else if(event_type == MEM_READ_STALE || event_type == MEM_WRITE_STALE) {
         PointerMetadata *src = (PointerMetadata *)ptr;
@@ -210,25 +157,33 @@ int write_event_log(EventType event_type, void *ptr, void *ptr2){
             snprintf(intended_generation_str, sizeof(intended_generation_str), "%zu",
                 intended_generation->generation);
         }
-        int written = snprintf(final_log, 255 ,"[EventType=%s,EventID=%d,Stale_Pointer=%p,Attempted_Generation=%zu,Intended_Generation=%s,Access_Size=%zu]\n",
+        written = snprintf(final_log, sizeof final_log, "[EventType=%s,EventID=%d,Stale_Pointer=%p,Attempted_Generation=%zu,Intended_Generation=%s,Access_Size=%zu]\n",
             event_type == MEM_READ_STALE ? "msr" : "msw",
-            event_id, 
+            event_id,
             src->points_to,
             (size_t)src->generation,
             intended_generation_str,
             stale_access->access_size);
-        if(write(event_log_fd, final_log, written) == -1){
-            perror("Failed to write to event log file");
-            exit(0);
-        }
     }
     else{
         fprintf(stderr, "Unknown event type: %d\n", event_type);
-        exit(0);
+        exit(EXIT_FAILURE);
     }
-    
-    int ret = event_id;
-    event_id++;
-    return ret;
-}
 
+    if (written < 0 || (size_t)written >= sizeof final_log) {
+        fprintf(stderr, "Event log formatting failed or was truncated\n");
+        exit(EXIT_FAILURE);
+    }
+    size_t offset = 0;
+    while (offset < (size_t)written) {
+        ssize_t count = write(event_log_fd, final_log + offset, (size_t)written - offset);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0) {
+            perror("Failed to write to event log file");
+            exit(EXIT_FAILURE);
+        }
+        offset += (size_t)count;
+    }
+    return event_id++;
+}

@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define EVENT_LOG_PATH "event_log.bin"
 
 typedef enum  {
     GENERATION_CREATION,
@@ -33,8 +34,8 @@ typedef struct {
 
 int write_event_log(EventType event_type, void *ptr, void *ptr2);
 void read_event_log();
-void close_event_log();
-int open_event_log();
+void close_event_log(void);
+int open_event_log(void);
 
 extern int event_log_fd;
 extern int event_id;
