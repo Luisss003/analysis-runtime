@@ -6,15 +6,18 @@
 
 # Runtime output
 /instrumentation/event_log.bin
+/instrumentation/allocator_log.jsonl
 
 # Generated LLVM bitcode
-*.bc
+instrumented/*.bc
 
 # Generated LLVM IR
 *.ll
 
 # Compiled test executables
 /instrumentation/test-instrumented
+/instrumentation/test.c
+/instrumentation/common.h
 
 # Debugging artifacts
 core
